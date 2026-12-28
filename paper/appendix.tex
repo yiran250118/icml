@@ -1,0 +1,257 @@
+\section{Implementation, Verbatim Prompts, and Scoring Protocols}
+\label{app:impl}
+
+\paragraph{LoRA Fine-Tuning Recipe.}
+All models freeze the base LLM (\texttt{Llama-3.1-8B-Instruct} or \texttt{Qwen2.5-7B-Instruct}) and its output unembedding projection in \texttt{bfloat16}, training rank-$16$ ($\alpha{=}32$, dropout $0.05$) LoRA adapters across all seven attention and MLP projections ($41.9$M trainable parameters on Llama, $40.4$M on Qwen2.5). Optimization uses fused AdamW (weight decay $0.01$, cosine schedule with $5\%$ warmup, gradient clipping $1.0$, global batch size $32$, peak LR $2{\times}10^{-4}$). MixATIS models train for $2$ epochs ($824$ optimizer steps); SemEval-2018 Task~1c models (including $\pi_{\text{rand1}}$, prompt-shuffled $\pi_{\text{rand2}}$, Held-Out $\pi_{\text{rand1}}$, and seed-$123$ replicates) train for $3$ epochs ($642$ optimizer steps; $546$ steps on the $5{,}815$-example held-out split). Target-order interventions share identical optimizer schedules and seeds ($\pi_{\text{rand1}}$: \texttt{trust, fear, joy, anger, surprise, sadness, anticipation, love, disgust, optimism, pessimism}; $\pi_{\text{rand2}}$: \texttt{pessimism, love, anger, optimism, trust, disgust, anticipation, fear, surprise, joy, sadness}); under \texttt{Random Order}, each example's label list is uniformly reshuffled each epoch.
+
+\paragraph{Verbatim System Prompts.}
+Both tasks omit any label-ordering instruction; MixATIS omits the intent inventory from the prompt, while SemEval $\pi_{\text{rand2}}$ additionally shuffles the listed emotions per example:
+\begin{itemize}\setlength{\itemsep}{1.5pt}\setlength{\parskip}{0pt}\setlength{\topsep}{2pt}
+\item \textbf{MixATIS / MixSNIPS (Slots-First JSON, verbatim):} \emph{``Identify every intent and slot using the dataset's label names. Return only a JSON object with keys slots and intents, in that order. intents is a list of distinct intent labels. slots is a list of [text,occurrence,entity,role] records in left-to-right source order. Copy text exactly from the utterance. occurrence is the ONE-BASED index of that exact contiguous word sequence, counting all occurrences from left to right including unlabeled ones. Use 1 for unique text. No duplicate or overlapping slots. No explanations. entity is the final component of the slot label; role is its preceding prefix, without the final dot. Use an empty string for a label with no prefix. Only use entity and role pairs from the dataset labels.''} User message: \texttt{"Utterance: \{x\}"}.
+\item \textbf{SemEval-2018 Task~1c (verbatim):} \emph{``Classify all emotions expressed in the tweet. Allowed emotions: anger, anticipation, disgust, fear, joy, love, optimism, pessimism, sadness, surprise, trust. Respond ONLY with compact JSON: \texttt{\{"labels":[...]\}}.''} Under \textbf{$\pi_{\text{rand2}}$ (No-Leak Prompt)}, the 11 allowed emotions are deterministically permuted per tweet ID so alphabetical prompt order cannot leak. User message is the raw tweet text.
+\end{itemize}
+
+\paragraph{Exact BPE Split, Cohorts, and Evaluation Protocols.}
+For any emitted prefix $P = [y_1,\dots,y_m]$, comparing tokenized JSON strings for closing (\texttt{...\,"y\_m"]\}}) vs.\ continuing (\texttt{...\,"y\_m","y\_c"]\}}) identifies the \textbf{Pre-Stop Boundary (Site~A)} as the last token of their longest common prefix (boundary tokens \texttt{"]\}}/\texttt{"]} vs.\ \texttt{","} in Llama-3/Qwen2.5 BPE). \textbf{Forced Continuation (Site~B)} appends \texttt{","} after $y_m$ (i.e., \texttt{,"} after the closed string \texttt{"y\_m"}) and decodes greedily to the closing quote. \textbf{Decoding Bias, Qwen2.5 Batch Protocol, and Statistical Tests.} Closing-bracket bias adds $\beta{<}0$ to closing boundary tokens (\texttt{"]\}}, \texttt{"]}, \texttt{]}) after $\ge 1$ emitted label; MixATIS Dev selection evaluates $\beta \in \{0,{-}2,{-}4,{-}6,{-}8\}$ and picks the strongest negative bias within $0.2$\,pp of greedy Dev OA ($\beta{=}{-}6$: 86.43\% vs.\ 86.56\%), transferring $\beta{=}{-}6$ zero-shot to BlendATIS and to \texttt{Qwen2.5-7B}. For \texttt{Qwen2.5-7B} in Table~\ref{tab:remedy}a, all $\beta$ settings share a unified left-padded batched logit-bias decoding harness (accounting for minor $\beta{=}0$ shifts vs.\ unbatched raw greedy in Table~\ref{tab:interventions}). All binary accuracy $p$-values use exact two-sided McNemar tests; BlendATIS LOO 95\% CIs use 1,000-resample 185-utterance cluster bootstraps. \textbf{Pre-Decode} extracts the representation at the final prompt token immediately prior to emitting \texttt{\{}. For controlled 3-way LOO prefixes on $K{=}3$ sets, the two retained labels are serialized in the evaluated model's training order (ascending for Canonical/Balanced-$K$/Random, descending for Reverse, $\pi_{\text{rand1}}$/$\pi_{\text{rand2}}$ for Fixed-Perm). For \textbf{Held-Out Transitivity}, we select six non-adjacent pairs $(A,C)$ with $A \prec_{\pi} C$ (\texttt{trust} before \texttt{joy}, \texttt{fear} before \texttt{anger}, \texttt{joy} before \texttt{sadness}, \texttt{anger} before \texttt{anticipation}, \texttt{sadness} before \texttt{disgust}, \texttt{anticipation} before \texttt{optimism}), removing all $1{,}023$ training tweets containing any pair while retaining all bridging $(A,B)$ and $(B,C)$ pairs ($5{,}815$ train tweets kept; zero training co-occurrence for $(A,C)$). For \textbf{Stop-Gate AUROC}, positive examples are matched-length complete prefixes ($P{=}Y$) and negative examples are premature prefixes ($P \subsetneq Y$), scored by $+\Delta_{\text{stop}} = \log P(\text{\texttt{]}}) - \log P(\text{\texttt{,}})$ (equivalently, premature positives scored by $-\Delta_{\text{stop}}$). Table~\ref{tab:interventions} evaluates all-$K$ matched-length stops (SemEval $K{\in}\{1,\dots,6\}$; BlendATIS all $K{\in}\{2,3\}$), whereas Table~\ref{tab:app-transitivity}b restricts to exact-$(K{-}1)$ stops so every premature prefix has a single omitted label $y^\star$; maximum-rank-stratified AUROC computes sample-weighted AUROC within strata of remaining labels after $\max_\pi P$ (\texttt{1--2}, \texttt{3--5}, \texttt{6+} on SemEval, omitting zero-remaining-label complete prefixes from within-stratum pairing; exact alphabetical $\max P$ rank strata on BlendATIS).
+
+\paragraph{Baseline, Counterfactual, Probing, and Steering Protocols.}
+\textbf{SC5 Vote ($\ge 2/5$)} draws $5$ independent samples per test tweet ($T{=}0.7$, $\text{top-}p{=}0.9$), retaining labels emitted in $\ge 2/5$ samples. \textbf{Count Head (best MLP)} trains a 2-layer MLP ($d{\to}256{\to}3$, ReLU, dropout $0.1$) over frozen Canonical last-layer representations to predict $K{\in}\{1,2,3\}$; \textbf{lazy automaton repair} re-decodes only malformed JSON outputs under a byte-level schema/substring prefix automaton. The $200$ \textbf{counterfactual three-clause triplets} (Table~\ref{tab:app-templates}) pair unseen single-intent ATIS test clauses across five connective templates. \texttt{Neutral} replaces the utterance/tweet with a content-free placeholder (\emph{``hello please help me''} / \emph{``this is a neutral sentence''}); \texttt{Mismatch} pairs the prefix with a randomly sampled utterance having disjoint gold labels. Pre-stop/pre-decode linear probes fit standardized multinomial $L_2$ logistic regression on $2{,}000$ training LOO states ($1{,}200$ for SFT trajectory checkpoints; $2{,}200$ for SemEval Site-B layer probing), masking emitted prefix labels to $-\infty$; the \textbf{shared-prefix-pair Hewitt--Liang control} assigns each unique ordered prefix pair $(y_1,y_2)$ a deterministic random label across train and test, directly penalizing prefix-memorizing probes. Matched $2{\times}2$ steering estimates train-only unit-norm mean-difference directions at Site~B ($\hat{\mathbf{v}}_c$) and Site~A ($\hat{\mathbf{v}}_{\text{CONT}}$) from $2{,}200$ training LOO states and applies $\mathbf{h}_l \leftarrow \mathbf{h}_l + \alpha \hat{\mathbf{v}}$ with zero test leakage; \textbf{Wrong-Elicit} tests strictly absent \texttt{Bef} labels ($293/308$ tweets have $\ge 1$ such label; Table~\ref{tab:app-steering} reports uniform $n{=}308$ denominators and notes conditional $n{=}293$ rates). For \textbf{Position-0 Geometry} ($n{=}400$ SemEval $K{=}3$, \texttt{L32}), we compute Linear CKA \citep{kornblith-etal-2019-cka} and fit an orthogonal Procrustes map $R^\star = \arg\min_{R \in O(d)} \|H_{\text{rand}} R - H_{\text{canon}}\|_F$ on training tweets before evaluating cross-model probe transfer on test tweets.
+
+\section{Complete Diagnostic, Causal, and Regularization Tables}
+\label{app:tables}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Raw pre-repair premature stopping across SLU benchmarks, key orders, and LLM families.} \texttt{Oracle-$K$} constrains only the closing bracket to emit exactly three labels. Over 81\% of fine-tuned $K{=}3$ errors are exact-two stops with 0.0\% over-prediction, contrasting with $3$-shot untuned prompting (81.1\% over-prediction).}
+\label{tab:app-raw-stop}
+\vskip 0.06in
+\small
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{6.0pt}
+\begin{tabular}{@{}l cccc@{}}
+\toprule
+\textbf{SLU Setting (Raw Greedy)} & \textbf{$K{=}3$ IA} & \textbf{Prem.\ Share} & \textbf{$\Delta_{\text{stop}}$ AUC} & \textbf{Oracle-$K$} \\
+\midrule
+Llama / BlendATIS / Slots-First & 50.81 & 89.0\% (81/91) & .703 & 82.16 \\
+Llama / BlendATIS / Intents-First & 44.32 & 89.3\% (92/103) & .746 & 69.73 \\
+Qwen2.5 / BlendATIS / Slots-First & 49.73 & 81.7\% (76/93) & .782 & 72.43 \\
+Llama / BlendSNIPS / Slots-First (aux.) & 83.97 & 81.5\% (75/92) & .898 & 89.02 \\
+\emph{3-Shot Llama (No SFT)} & \emph{7.57} & \emph{1.1\% (81.1\% ov.)} & -- & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Left:} Paired counterfactual connective templates ($200$ unseen three-clause ATIS triplets; Canonical drops 51.5\,pp, $p{=}8.8{\times}10^{-23}$, 0.0\% over-prediction). \textbf{Right:} Controlled LOO semantic grounding on BlendATIS ($555$ identical prefixes, prefix-masked unseen candidate ranking vs.\ unmasked greedy in Table~\ref{tab:interventions}, \texttt{Llama-3.1-8B}).}
+\label{tab:app-templates}
+\label{tab:app-loo-controls}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.6pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l cc cc | l cccc@{}}
+\toprule
+\textbf{Paired Template ($n{=}200$)} & \multicolumn{2}{c}{\textbf{Canonical}} & \multicolumn{2}{c|}{\textbf{Random}} & \textbf{MixATIS Regime (555 LOO)} & \textbf{Full T1/T3} & \textbf{No-Slots} & \textbf{Neutral} & \textbf{Mismatch} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){7-10}
+& \textbf{IA} & \textbf{Prem.} & \textbf{IA} & \textbf{Prem.} & & & & & \\
+\midrule
+Comma + \emph{and} (\texttt{A, B and C}) & \textbf{82.5} & 2.5 & 94.5 & 0.0 & Canonical (\texttt{A$\to$Z}) & 78.7/95.5 & 75.7/93.3 & 12.1 & 1.1 \\
+Discourse (\texttt{A. additionally...}) & 82.0 & 3.5 & \textbf{95.0} & 0.5 & Balanced-$K$ (\texttt{A$\to$Z}) & 71.7/92.2 & 67.9/89.2 & 9.9 & 0.5 \\
+Multi-\emph{and} (\texttt{A and B and C}) & 75.0 & 9.5 & 83.0 & 4.0 & Reverse Lex.\ (\texttt{Z$\to$A}) & 70.5/82.9 & 69.2/85.6 & 16.2 & 0.5 \\
+Bare juxtaposition (\texttt{A B C}) & 66.5 & 15.5 & 82.5 & 10.5 & \textbf{Random Order} & \textbf{97.5/99.1} & \textbf{96.6/99.3} & 11.0 & 0.2 \\
+Subordinating (\texttt{while A, B after C}) & \textbf{31.0} & \textbf{55.0} & \textbf{55.0} & \textbf{39.5} & & & & & \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{(a) Held-Out Label-Pair Transitivity ($n{=}62$ $K{=}2$, $n{=}771$ all-$K$, \texttt{Llama-3.1-8B}):} removing all $1{,}023$ training tweets with $(A,C)$ co-occurrences yields a $+25.8$\,pp ($3.3{\times}$) $K{=}2$ gap ($+9.7$\,pp above full Random Order's unigram asymmetry; prob.\ 27.6\% vs.\ 12.5\%), while all-$K$ ($1.35{\times}$, $+4.8$\,pp) does not exceed Random ($1.37{\times}$, $+8.0$\,pp), showing pairwise transitions drive most of the all-$K$ barrier. \textbf{(b) Maximum-Rank-Stratified Stop AUROC} evaluated on exact-$(K{-}1)$ Canonical natural-stop cohorts (SemEval $n{=}234$ Aft / $308$ Bef / $1{,}035$ complete, strata \texttt{1--2 / 3--5 / 6+}; BlendATIS $n{=}81$ Nat / $500$ $K{=}2$ complete; because Canonical natural stops condition on $\Delta_{\text{stop}}{>}0$, we also corroborate stop-gate gains on the unbiased fixed teacher-forced LOO prefixes in Table~\ref{tab:app-sft}: $.881{\to}.975$): Random retains $+0.148$ on BlendATIS and $+0.045$ on SemEval.}
+\label{tab:app-transitivity}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l cc cc | l cccc@{}}
+\toprule
+\multicolumn{5}{@{}l|}{\textbf{(a) Held-Out Label-Pair Transitivity (6 Zero-Co-Occur.\ Pairs, $\pi_{\text{rand1}}$)}} & \multicolumn{5}{l}{\textbf{(b) Maximum-Rank-Stratified Stop AUROC Controls}} \\
+\midrule
+\textbf{Model} & \textbf{$K{=}2$ $A{\to}C$ / $C{\to}A$} & \textbf{Ratio} & \textbf{All-$K$ $A{\to}C$ / $C{\to}A$} & \textbf{T3 ($K{=}2$)} & \textbf{Benchmark / Model} & \textbf{All} & \textbf{Aft-Only} & \textbf{Bef-Only} & \textbf{Rank-Strat.} \\
+\midrule
+\textbf{HeldOut-$\pi_{\text{rand1}}$ (0 cooc)} & \textbf{37.1 / 11.3\%} & \textbf{3.3$\times$} & 18.4 / 13.6\% & 61.3 / 32.3 & SemEval Canonical & .548 & .750 & \textbf{.395} & .596 (.59/.59/.66) \\
+Full $\pi_{\text{rand1}}$ (seen) & 59.7 / 19.4\% & 3.1$\times$ & 45.5 / 15.4\% & 90.3 / 46.8 & \textbf{SemEval Random} & \textbf{.655} & .567 & \textbf{.722} & \textbf{.641} (.68/.63/.67) \\
+Random Order & 64.5 / 48.4\% & 1.3$\times$ & 29.4 / 21.4\% & 95.2 / 74.2 & BlendATIS Canonical & .721 & .860 & \textbf{.644} & .755 \\
+\multicolumn{5}{@{}l|}{\emph{Seen $K{=}2$ ($n{=}1{,}245$): HeldOut 70.0/44.4\%, Full $\pi$ 68.0/24.7\%, Rand 76.6/86.9\%.}} & \textbf{BlendATIS Random} & \textbf{.908} & \textbf{.916} & \textbf{.904} & \textbf{.903} (\textbf{+0.148}) \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Cross-order residual activation patching, Site-B layer-wise probing, and Logit-Lens readout on SemEval-2018 (\texttt{Llama-3.1-8B}).} Patching layer 12 all-tokens vs.\ Site-B last-token separates context-wide signal (51.6\% vs.\ 9.4\%) from layer 12$\to$16 arrival at Site~B (53.9\%) and conflict sign reversal between layers 16 and 20 (amplifying through layers 24--28). Meanwhile, Canonical \texttt{Bef} final-layer (layer 32) linear probing decodes 47.1\% Top-1 / 82.8\% Top-3 (Random layer 32: 43.8\% / 82.1\%) despite 0.0\% frozen output-projection readout.}
+\label{tab:app-patching}
+\label{tab:app-logitlens}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.8pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l cccccccc@{}}
+\toprule
+\textbf{Residual Patching / Site-B Probing (SemEval, \texttt{Llama-3.1-8B})} & \textbf{L4} & \textbf{L8} & \textbf{L12} & \textbf{L16} & \textbf{L20} & \textbf{L24} & \textbf{L28} & \textbf{L32} \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{(a) Cross-Order Residual Activation Patching (Target = Canonical, Donor Stream Patched at Layer $L$)}} \\
+Rand.$\to$Canon.\ Earlier-Ranked ($n{=}308$) Top-1 (\textbf{All Tokens}) & 0.0 & 1.0 & \textbf{51.6} & 57.5 & 59.4 & 60.4 & 59.4 & -- \\
+Rand.$\to$Canon.\ Earlier-Ranked ($n{=}308$) Top-1 (\textbf{Site-B Last Token Only}) & 0.0 & 0.0 & \textbf{9.4} & \textbf{53.9} & 56.5 & 59.4 & 59.1 & -- \\
+$\pi_{\text{rand1}}\to$Canon.\ Conflict $\Delta$ (\textbf{All Tokens}, pp) & $+74.4$ & $+64.4$ & $+22.8$ & $+7.8$ & \textbf{$-3.6$} & \textbf{$-9.3$} & \textbf{$-11.7$} & -- \\
+$\pi_{\text{rand1}}\to$Canon.\ Conflict $\Delta$ (\textbf{Site-B Last Token}, pp) & $+72.2$ & $+71.2$ & $+49.5$ & $+21.4$ & \textbf{$-1.8$} & \textbf{$-8.5$} & \textbf{$-13.2$} & -- \\
+Rev.$\to$Canon.\ Conflict $\Delta$ (\textbf{All Tokens}, pp) & $+72.2$ & $+55.2$ & $+16.0$ & \textbf{$-3.2$} & \textbf{$-21.0$} & \textbf{$-29.5$} & \textbf{$-37.7$} & -- \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{(b) Site-B Layer-Wise Linear Probing ($C{=}0.1$, $2{,}200$ train LOO $\to$ $n{=}308$ Bef) vs.\ Observational Logit-Lens (Unseen T1)}} \\
+Canonical \texttt{Bef} Site-B Linear Probe (T1 / T3 \%) & 40.9/77.6 & 43.2/82.5 & 46.1/82.5 & 47.7/84.7 & 39.6/84.4 & 43.5/82.5 & 47.7/82.1 & \textbf{47.1/82.8} \\
+Canonical \texttt{Bef} Logit-Lens (Greedy / Unseen T1 \%) & -- & 0.0/4.2 & -- & 0.0/14.6 & 0.0/8.4 & 0.7/19.2 & 0.0/3.9 & \textbf{0.0 / 0.0} \\
+Canonical \texttt{Aft} Logit-Lens (Greedy / Unseen T1 \%) & -- & 0.0/44.0 & -- & 0.0/12.0 & 0.0/12.4 & 0.9/36.3 & 6.4/65.4 & \textbf{70.5/70.5} \\
+Random \texttt{Bef} Logit-Lens (Greedy / Unseen T1 \%) & -- & 0.0/2.9 & -- & 0.0/17.2 & 0.0/40.9 & 0.3/36.4 & 12.0/33.4 & \textbf{59.1/58.8} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Full LoRA block ablation, SemEval-2018 task utility (including Test EM), and per-block Frobenius norms $\|\Delta W_l\|_F$ (mean and sum across all 7 LoRA matrices per layer in each block: 84/84/56 matrices).} Disabling late blocks drops Test EM by $-2.80$\,pp (layers 24--31) and $-4.64$\,pp (layers 20--31) while leaving \texttt{Bef} at 0.00\%; MixATIS LoRA norms show the same non-degenerate depth profile (Canon.\ 0.68/0.65/0.67, Rev.\ 0.69/0.67/0.68, Rand.\ 0.71/0.69/0.72). Minor $s{=}42$ swap differences (51.30 vs.\ 51.95\%) reflect full-JSON greedy decoding vs.\ unseen-emotion prefix-masked scoring.}
+\label{tab:app-lora-full}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.6pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l ccccc cc@{}}
+\toprule
+\textbf{SemEval LoRA Configuration (\texttt{Llama-3.1-8B})} & \textbf{Bef T1} & \textbf{Aft T1} & \textbf{Test Jacc.} & \textbf{Test EM} & \textbf{Test Mac-F1} & \textbf{JSON Valid} & \textbf{Block $\|\Delta W_l\|_F$ (Mean)} \\
+\midrule
+All LoRA Off (Untuned Base) & 38.31\% & 47.86\% & 45.54 & 14.36 & 50.51 & 99.11\% & -- \\
+Full Canonical (layers 0--31) & 0.00\% & 70.51\% & 64.59 & 32.13 & 58.76 & 100.0\% & Layers 0--11: 1.01 (85.1) \\
+Canon.\ Late-Off (layers 24--31 Off) & 0.00\% & 70.51\% & 63.20 & 29.33 & 58.68 & 100.0\% & Layers 12--23: 0.79 (66.7) \\
+Canon.\ Late-Off (layers 20--31 Off) & 0.00\% & 67.95\% & 61.70 & 27.49 & 58.59 & 99.97\% & Layers 24--31: 0.70 (39.3) \\
+Canon.\ Early-Off (layers 0--11 Off) & 23.70\% & 64.53\% & 60.43 & 26.85 & 53.94 & 99.94\% & -- \\
+Swap Rand.$\to$Canon.\ 0--11 ($s{=}42$ / 2-seed) & 51.30 / 51.95\% & 58.55\% & 64.07 & 31.11 & 57.74 & 100.0\% & -- \\
+Swap Canon.$\to$Rand.\ 0--11 ($s{=}42$ / 2-seed) & 13.31 / 10.55\% & 70.09\% & 61.55 & 29.46 & 54.62 & 100.0\% & -- \\
+Swap Rand.$\to$Canon.\ 0--23 ($s{=}42$ / 2-seed) & 59.74 / 58.60\% & 58.12\% & 63.34 & 30.84 & 56.56 & 100.0\% & -- \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Matched $2{\times}2$ steering sweep and Site-A / Site-B unembedding-subspace controls on SemEval-2018 ($n{=}308$ Bef, \texttt{Llama-3.1-8B}).} All rates divide by $n{=}308$ for uniform comparison; on the $293$ tweets possessing $\ge 1$ strictly absent \texttt{Bef} label, Wrong-Elicit at \texttt{L28} $\alpha{=}30$ is $117/293 = 39.93\%$ (vs.\ $37.99\%$ over $308$). The main sweep applies the $2{,}200$-sample LOO Site-A direction (96.10\%, $-5.59$ nats), whereas the Site-A subspace decomposition recomputes the direction directly on the matched \texttt{L28} boundary cohort (100.0\%, $-8.58$ raw vs.\ $-6.80$ orth-$U_{\text{punct}}$). Site-B steering relies heavily on the unembedding subspace (orth-$U_{\text{emo}}$ drops 41.2\%$\to$15.9\%), whereas Site-A continuation steering retains 100\% stop-flipping orthogonal to $U_{\text{punct}}$.}
+\label{tab:app-steering}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l c c ccccc c@{}}
+\toprule
+\textbf{Layer / $\alpha$} & \textbf{Rel.\ $\|\cdot\|$} & \textbf{+Target (ok / err)} & \textbf{Prob.} & \textbf{Oracle-Free} & \textbf{Neutral} & \textbf{Wrong-Elicit} & \textbf{Stop$\to$Cont} & \textbf{Stop Flip (Near-Bd)} \\
+\midrule
+Baseline ($\alpha{=}0$) & 0.00 & 0.00\% & 0.23\% & 0.00\% & 0.00\% & 0.00\% & 0.00\% & 0.00\% (0.0\%) \\
+\texttt{L24}, $\alpha{=}10$ & .35 & 5.19\% (9.8 / 2.2) & 6.54\% & 3.90\% & 2.60\% & 9.74\% & 0.00\% & 21.43\% (81.5\%) \\
+\texttt{L24}, $\alpha{=}20$ & .69 & 23.05\% (30.3 / 18.3) & 23.24\% & 12.01\% & 14.29\% & 33.77\% & 0.00\% & 62.99\% (100.0\%) \\
+\texttt{L24}, $\alpha{=}30$ & 1.03 & 42.86\% (50.8 / 37.6) & 40.05\% & 20.45\% & 42.21\% & 54.22\% & 0.00\% & 100.0\% (100.0\%) \\
+\texttt{L28}, $\alpha{=}10$ & .24 & 0.97\% (1.6 / 0.5) & 2.24\% & 0.65\% & 0.97\% & 2.92\% & 0.00\% & 20.78\% (79.0\%) \\
+\texttt{L28}, $\alpha{=}20$ & .47 & 14.61\% (23.0 / 9.1) & 16.94\% & 9.09\% & 10.06\% & 21.75\% & 0.00\% & 50.65\% (100.0\%) \\
+\texttt{L28}, $\alpha{=}30$ & .70 & \textbf{41.23\%} (\textbf{50.8} / 35.0) & \textbf{36.26\%} & \textbf{20.13\%} & 18.18\% & 37.99\% & \textbf{0.00\%} & \textbf{96.10\%} (\textbf{100.0\%}) \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{Site-B Subspace ($U_{\text{emo}}$):} \texttt{L24} $\alpha{=}20$ ($\|\Pi_U\hat{v}\|{=}0.164$): mean-diff 23.1/33.8\%, direct $U$ 64.9/69.2\%, orth-$U$ 14.6/30.2\%;} \\
+\multicolumn{9}{@{}l}{\quad \texttt{L28} $\alpha{=}30$ ($\|\Pi_U\hat{v}\|{=}0.231$): mean-diff 41.2/38.0\%, direct $U$ 70.1/77.0\%, orth-$U$ 15.9/24.7\% (Target / Wrong-Elicit over $n{=}308$; $293$ eligible).} \\
+\multicolumn{9}{@{}l}{\emph{Site-A Subspace (\texttt{L28} $\alpha{=}30$, matched boundary direction):} $\|\Pi_U\hat{v}_{\text{CONT}}\|{=}0.121$; raw \textbf{100.0\%} ($-8.58$ nats), direct $U$ \textbf{100.0\%} ($-23.10$), \textbf{orth-$U$ 100.0\%} ($-6.80$).} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{BlendATIS pre-stop probe regularization sweep (\textbf{Left}: $C{\in}\{0.01\dots 1000\}$, $n{=}80$ deduplicated natural stops vs.\ $555$ LOO) and shared-prefix-pair Hewitt--Liang selectivity control (\textbf{Right}: \texttt{Llama-3.1-8B}, \texttt{L32}).} Natural-stop accuracy is evaluated on $n{=}81$ exact stops; the shared-prefix control assigns each unique ordered prefix pair $(y_1,y_2)$ a deterministic random class across the $n{=}555$ LOO prefixes, with Selectivity $= \text{LOO} - \text{Pair Ctrl}$ ($-22.2$\,pp Untuned vs.\ $+18.6$\,pp Canonical vs.\ $+43.6$\,pp Random at $C{=}0.1$).}
+\label{tab:app-probe-reg}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.2pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l ccccc | ccccc@{}}
+\toprule
+& \multicolumn{5}{c|}{\textbf{Regularization Sweep (\texttt{L32}, Nat.\ / LOO T1 \%)}} & \multicolumn{5}{c}{\textbf{Shared-Prefix-Pair Selectivity (\texttt{L32}, $n{=}81$ Nat.)}} \\
+\cmidrule(lr){2-6}\cmidrule(lr){7-11}
+\textbf{Model (\texttt{Llama-3.1-8B})} & $C{=}0.01$ & $0.1$ & $1.0$ & $10$ & $1000$ & \textbf{$C$} & \textbf{Nat.\ (Aft/Bef)} & \textbf{LOO} & \textbf{Pair Ctrl} & \textbf{Sel.} \\
+\midrule
+Untuned Base & 46.2/56.2 & 53.8/55.9 & 51.2/55.1 & 48.8/56.4 & 47.5/53.7 & 0.1 / 1k & 39.5 (37.9/40.4) / 44.4 & 56.9 / 56.8 & 79.1 / 80.5 & $-22.2$ / $-23.8$ \\
+Canonical (\texttt{A$\to$Z}) & 27.5/61.8 & 32.5/65.4 & 32.5/65.9 & 30.0/63.6 & 31.2/64.1 & 0.1 / 1k & 29.6 (24.1/32.7) / 33.3 & 65.2 / 68.3 & 46.7 / 46.5 & $+18.6$ / $+21.8$ \\
+\textbf{Random Order} & \textbf{55.0/84.3} & \textbf{60.0/84.9} & \textbf{58.8/84.0} & \textbf{56.2/82.2} & \textbf{56.2/82.2} & 0.1 / 1k & \textbf{53.1} (55.2/51.9) / \textbf{58.0} & \textbf{81.1 / 81.8} & \textbf{37.5 / 38.7} & \textbf{+43.6 / +43.1} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Matched-$K{=}3$ Position-0 hidden probing, single-token output ranking, empty-slot controls, Linear CKA, and Orthogonal Procrustes alignment (\texttt{Llama-3.1-8B}, \texttt{L32}).} Right column fits $R^\star \in O(4096)$ via SVD on training tweets and evaluates Exact-3 transfer of the standardized Canonical one-vs-rest probe ($C{=}1.0$) on the $n{=}400$ SemEval $K{=}3$ test tweets (C$\to$C 41.25\%, raw C$\to$R 28.00\%, Procrustes-aligned C$\to$R \textbf{43.50\%}; normalized gold/absent $\cos U$ 0.1978/0.1618 vs.\ 0.2033/0.1694), indicating high geometric similarity and substantially recoverable cross-model probe transfer under orthogonal alignment.}
+\label{tab:app-pos0-matched}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.6pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l cc cc cc c@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{SemEval $K{=}3$ ($n{=}400$)}} & \multicolumn{2}{c}{\textbf{MixATIS ID $K{=}3$ ($n{=}153$)}} & \multicolumn{2}{c}{\textbf{BlendATIS OOD $K{=}3$ ($n{=}185$)}} & \textbf{SemEval Geometry} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-8}
+\textbf{Model (\texttt{L32} Pos-0)} & \textbf{Hid.\ F1/Ex3} & \textbf{1-Tok Out.} & \textbf{Gold Slots} & \textbf{Empty \texttt{[]}} & \textbf{Pred.\ Slots} & \textbf{Empty \texttt{[]}} & \textbf{CKA / Procrustes} \\
+\midrule
+Untuned Base & -- & -- & 68.6 / 45.1 & 7.5 / 0.0 & 64.1 / 35.1 & 7.0 / 0.0 & Linear CKA = \textbf{0.9612} \\
+Canonical (\texttt{A$\to$Z}) & \textbf{58.2} / 38.3 & 15.3 & 73.4 / 58.8 & 28.7 / 2.0 & 64.4 / 46.5 & 22.0 / 2.2 & C$\to$C: 41.25\% (gap .036) \\
+\textbf{Random Order} & 58.0 / \textbf{38.5} & \textbf{54.5} & \textbf{83.8 / 85.6} & \textbf{66.4 / 43.1} & \textbf{73.8 / 68.1} & \textbf{61.2 / 37.3} & C$\to$R raw 28.0\% $\to$ \textbf{43.50\%} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{\textbf{Fixed-cohort paired Canonical vs.\ Random-Order SFT trajectories on MixATIS$\to$BlendATIS (\texttt{Llama-3.1-8B}).} All checkpoints are evaluated on identical 555 LOO prefixes, 500 true $K{=}2$ prefixes, and 81 fixed canonical early-stop prefixes using $1{,}200$-sample trajectory probes (explaining minor offsets vs.\ Table~\ref{tab:probes}'s $2{,}000$-sample probes).}
+\label{tab:app-sft}
+\vskip 0.06in
+\footnotesize
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{3.4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l c cc cc cc cc@{}}
+\toprule
+& & \multicolumn{2}{c}{\textbf{BlendATIS $K{=}3$ IA}} & \multicolumn{2}{c}{\textbf{Fixed $\Delta_{\text{LOO}}$ (AUC)}} & \multicolumn{2}{c}{\textbf{Fixed-Nat L24 / L32}} & \multicolumn{2}{c}{\textbf{LOO $<\min$ FC}} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}
+\textbf{SFT Step (Seed)} & \textbf{Test OA (C/R)} & \textbf{Canon.} & \textbf{Rand.} & \textbf{Canon.} & \textbf{Rand.} & \textbf{Canon.} & \textbf{Rand.} & \textbf{Canon.} & \textbf{Rand.} \\
+\midrule
+0\% Untuned & -- & -- & -- & $-1.76$ (.879) & $-1.76$ (.879) & 51.9 / 49.4 & 51.9 / 49.4 & -- & -- \\
+10\% (step 82, $s{=}42$) & 42.6 / 47.8 & 42.7 & 58.4 & $+4.18$ (.888) & $-3.57$ (\textbf{.982}) & 44.4 / 44.4 & 45.7 / 49.4 & 50.3 & \textbf{90.8} \\
+15\% (step 124, $s{=}42$) & -- & 66.0 & 38.9 & $+2.02$ (.892) & $+0.94$ (\textbf{.979}) & 35.8 / 35.8 & \textbf{72.8} / \textbf{63.0} & 31.9 & \textbf{96.8} \\
+20\% (step 165, $s{=}42$) & -- & 57.3 & 42.7 & $+2.37$ (.890) & $-1.46$ (\textbf{.967}) & 33.3 / 33.3 & \textbf{66.7} / 48.1 & 31.4 & \textbf{95.7} \\
+25\% (step 206, $s{=}42$) & -- & 46.0 & 43.8 & $+3.63$ (.893) & $-0.42$ (\textbf{.973}) & 30.9 / 27.2 & \textbf{65.4} / \textbf{63.0} & 30.8 & \textbf{95.1} \\
+50\% (step 412, $s{=}42$) & -- & 38.4 & 36.2 & $+5.36$ (.858) & $+0.69$ (\textbf{.967}) & 29.6 / 25.9 & \textbf{66.7} / 35.8 & 63.8 & \textbf{97.8} \\
+100\% (step 824, $s{=}42$) & 57.1 / 58.9 & 50.8 & 47.0 & $+3.92$ (.881) & $-1.52$ (\textbf{.975}) & 32.1 / 25.9 & \textbf{61.7} / \textbf{54.3} & 57.3 & \textbf{96.8} \\
+\midrule
+10\% (step 82, $s{=}123$) & -- & 44.9 & 73.5 & $+5.13$ (.861) & $-4.66$ (\textbf{.977}) & 28.4 / 27.2 & \textbf{59.3} / \textbf{59.3} & 23.2 & \textbf{98.4} \\
+15\% (step 124, $s{=}123$) & -- & 36.2 & 22.7 & $+6.60$ (.753) & $+2.09$ (\textbf{.951}) & 25.9 / 28.4 & \textbf{54.3} / \textbf{58.0} & 35.7 & \textbf{90.8} \\
+20\% (step 165, $s{=}123$) & -- & 57.8 & 50.8 & $-0.30$ (.857) & $-1.96$ (\textbf{.962}) & 25.9 / 23.5 & \textbf{61.7} / \textbf{56.8} & 22.2 & \textbf{93.0} \\
+25\% (step 206, $s{=}123$) & -- & 54.6 & 60.0 & $+0.59$ (.849) & $-3.60$ (\textbf{.969}) & 30.9 / 23.5 & \textbf{60.5} / \textbf{51.9} & 18.4 & \textbf{95.1} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\section{Qualitative Examples}
+\label{app:cases}
+
+\paragraph{BlendATIS $K{=}3$ Lockout vs.\ Random Order.}
+On BlendATIS \#181 (\emph{``how much capacity does this aircraft have and what is the distance from airport to city with ground service''}; gold \texttt{capacity}, \texttt{distance}, \texttt{ground\_service}), Canonical \texttt{Llama-3.1-8B} stops early at \texttt{atis\_capacity} and \texttt{atis\_ground\_service}. Because \texttt{atis\_distance} sorts alphabetically before \texttt{atis\_ground\_service} (\texttt{Bef}), forced continuation mispredicts high-frequency \texttt{atis\_flight} even though \texttt{L24} probes decode \texttt{atis\_distance}. Under Random-Order SFT, \texttt{atis\_distance} is recovered with $>99\%$ conditional probability upon continuation and emitted directly under $\beta{=}{-}6$.
+
+\paragraph{SemEval-2018 Early-LoRA Lockout and Steering Case.}
+On a SemEval test tweet (\emph{``Wooo so happy right now! Just bought my tickets to see @user next summer in Dublin. Can't wait''}; gold \texttt{\{anticipation, joy, love, optimism\}}), Canonical \texttt{Llama-3.1-8B} emits \texttt{["joy","love","optimism"]} while omitting \texttt{"anticipation"} (sorting before \texttt{"optimism"}). Forced continuation assigns \texttt{"anticipation"} $<0.3\%$ probability ($\text{rank} \ge 4$) despite Site-B \texttt{L32} linear probing ranking it Top-1. Swapping early LoRA layers 0--11 to Random Order---or injecting the train-only \texttt{"anticipation"} mean-difference vector at layer 28---promotes \texttt{"anticipation"} directly to Top-1 output under the frozen output projection.

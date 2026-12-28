@@ -1,0 +1,360 @@
+% ICML 2026 Paper (strictly <= 8 main pages + Impact Statement + References + Appendix)
+\documentclass{article}
+\usepackage{times}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb,multirow}
+\usepackage{hyperref}
+\usepackage{icml2026}
+\renewcommand{\labelitemi}{$\bullet$}
+\let\oldtexttt\texttt
+\renewcommand{\texttt}[1]{{\upshape\oldtexttt{#1}}}
+\setlength{\textfloatsep}{3.5pt plus 1.0pt minus 1.0pt}
+\setlength{\dbltextfloatsep}{4.0pt plus 1.0pt minus 1.0pt}
+\setlength{\intextsep}{3.5pt plus 1.0pt minus 1.0pt}
+\setlength{\abovecaptionskip}{2.0pt}
+\setlength{\belowcaptionskip}{0pt}
+\renewcommand{\dbltopfraction}{0.88}
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\textfraction}{0.08}
+\setcounter{dbltopnumber}{2}
+\raggedbottom
+
+\icmltitlerunning{Order-Coupled Recovery Lockout and Early-Adapter Localization in Fine-Tuned LLMs}
+
+\begin{document}
+
+\twocolumn[
+\icmltitle{When Generative Set Parsers Stop Too Early:\\Order-Coupled Recovery Lockout and Early-Adapter Localization in Fine-Tuned LLMs}
+\icmlsetsymbol{equal}{*}
+\begin{icmlauthorlist}
+\icmlauthor{Anonymous Authors}{anon}
+\end{icmlauthorlist}
+\icmlaffiliation{anon}{Anonymous Institution}
+\icmlcorrespondingauthor{Anonymous Authors}{anonymous@example.com}
+\icmlkeywords{Mechanistic Interpretability, Large Language Models, Multi-Label Generation, LoRA, Spoken Language Understanding}
+\vskip 0.25in
+]
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+Autoregressive language models often predict unordered label sets by generating a sorted list, yet fine-tuned models frequently omit valid labels and close the list prematurely. Studying multi-intent spoken language understanding (MixATIS$\to$BlendATIS) and multi-label emotion classification (SemEval-2018) on \texttt{Llama-3.1-8B} and \texttt{Qwen2.5-7B}, we separate the decision to stop from the ability to recover an omitted label after forced continuation. Across alphabetical, reverse, and two arbitrary fixed permutations, fixed training orders selectively suppress recovery of labels that should have appeared earlier---dropping recovery to 0--13\% on SemEval---while degrading stop-boundary separability. Yet final-layer linear probes still decode 47\% of these locked-out labels even when the frozen output projection recovers none. Multi-seed adapter swaps, sublayer ablations, and residual activation patching reveal that early MLP adapters (layers 0--11) strongly control recovery unlocking, whereas shifting the learned ordering rule requires early-to-mid layers. Randomizing label order per epoch removes lockout, sharpens stop separability, and makes a single-pass closing-bracket bias substantially more effective under phrasing shift ($+10$--$14$ points on BlendATIS $K{=}3$), while trading Jaccard and over-prediction for higher Macro-F1 on SemEval.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{figures/fig1_mechanism_overview.pdf}
+\caption{\textbf{Conceptual overview and diagnostic token sites.} Given an unordered label set $Y$ and incomplete prefix $P \subsetneq Y$, we separate \textbf{Site~A} (the stop boundary \texttt{]} vs.\ \texttt{,}) from \textbf{Site~B} (forced continuation \texttt{,"}). Under a fixed training order $\pi$, early MLP adapters (layers 0--11) drive recovery lockout while early-to-mid adapters transfer $\pi$, leaving earlier-ranked omissions linearly decodable in the final layer despite zero greedy output. Randomizing training order removes lockout and sharpens stop separability, enabling single-pass closing-bracket control ($z'_{\text{stop}}{=}z_{\text{stop}}{+}\beta$, $\beta{<}0$).}
+\label{fig:overview}
+\end{figure*}
+
+Fine-tuned autoregressive language models are increasingly used to predict unordered label sets as serialized lists, from multi-intent spoken language understanding (SLU; \citealp{song-etal-2024-promptslu,yin-etal-2025-eclm}) to multi-label text classification \citep{ma-etal-2025-large-language}. Standard fine-tuning pipelines sort each target set into a canonical order, usually alphabetical. In practice, however, these generative parsers often stop too early: they emit a valid subset of labels and close the list prematurely, especially on three-label inputs or under compositional phrasing shift \citep{yoon-etal-2024-blendx}.
+
+Prior studies offer two puzzling observations. Fixed label orders induce order memorization and suppress competing labels \citep{li-etal-2024-dynamic,ma-etal-2025-large-language}, yet randomly shuffling label order during training often \emph{lowers} default greedy accuracy \citep{jung-etal-2023-cluster}. Why does canonical sorting create such a sharp failure mode, why does naive shuffling seem worse under greedy decoding, and which internal components actually implement fixed-order constraints?
+
+Answering these questions requires separating three distinct stages of set generation (Figure~\ref{fig:overview}): (1)~\emph{initial omission} of a true label, (2)~the \emph{pre-stop decision} at the list boundary (\textbf{Site~A}: emitting \texttt{]} vs.\ \texttt{,}), and (3)~\emph{post-omission recovery} when forced to continue (\textbf{Site~B}: predicting the next label after \texttt{,"}). Evaluating both structured SLU (MixATIS$\to$BlendATIS) and natural emotion classification (SemEval-2018 Task~1c; \citealp{mohammad-etal-2018-semeval}) across \texttt{Llama-3.1-8B} and \texttt{Qwen2.5-7B}, we establish three main findings:
+
+\begin{enumerate}\setlength{\itemsep}{2.0pt}\setlength{\parskip}{0pt}\setlength{\topsep}{2.5pt}
+\item \textbf{Fixed orders lock out earlier-ranked omissions.} Across alphabetical, reverse, and two arbitrary fixed permutations (including a prompt-shuffled control with no alphabetical cue), fixed serialization consistently suppresses recovery of labels that precede the emitted prefix. Holding out all training co-occurrences of six label pairs reveals that pairwise transitions drive most of this barrier on multi-label inputs, while unseen two-label pairs retain a modest directional carryover.
+\item \textbf{Lockout reflects readout misalignment linked to early MLP adapters.} On locked-out SemEval examples, final-layer linear probes still predict nearly half of the omitted labels even though the frozen output projection emits none. Non-oracle LoRA swaps (with zero-effect same-order cross-seed controls), sublayer splits, \texttt{Qwen2.5-7B} replication, and residual activation patching show that early MLP adapters (layers 0--11) produce the largest isolated unlocking effect, whereas shifting the learned ordering preference requires broader early-to-mid layers.
+\item \textbf{Order randomization sharpens stop separability and unlocks single-pass control.} Although per-epoch randomization terminates more frequently under default greedy decoding, it eliminates directional lockout and improves rank-controlled stop separability. Consequently, adding a negative scalar bias to the closing-bracket logit unlocks large recall gains under phrasing shift in one decoding pass, and clarifies the Macro-F1 versus over-prediction trade-off on natural emotion classification.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Serialization Order in Multi-Label Generation and SLU.}
+Output order strongly affects autoregressive sequence-to-set decoders \citep{vinyals-etal-2016-order,nam-etal-2017-maximizing,yang-etal-2018-sgm,yang-etal-2019-deep}, while naive per-epoch shuffling can lower multi-label F1 \citep{jung-etal-2023-cluster}. Closely related to our decoding test, \citet{li-etal-2024-dynamic} studied seq2seq order memorization using dynamic ordering and multiplicative end-of-sequence scaling $p'(\text{EOS}) \propto \gamma p(\text{EOS})$ ($\gamma{<}1$). For LLMs, \citet{ma-etal-2025-large-language} documented canonical label suppression on SemEval-2018 and GoEmotions \citep{demszky-etal-2020-goemotions} using multi-sample aggregation. In multi-intent SLU \citep{hemphill-etal-1990-atis,coucke-etal-2018-snips,qin-etal-2020-agif,qin-etal-2021-gl,pham-etal-2023-misca,zhang-etal-2025-lcan,yin-etal-2025-midlm}, generative parsers \citep{song-etal-2024-promptslu,wang-etal-2025-lsenlu,yin-etal-2025-eclm,li-zhu-2026-gemis} suffer steep drops under BlendX phrasing shift \citep{yoon-etal-2024-blendx}. Rather than proposing order randomization or closing-token scaling ($\beta{=}\ln\gamma$) as new decoding tricks, we dissect \emph{how} fine-tuned LLMs learn, generalize, and causally implement arbitrary ordering constraints across layers.
+
+\paragraph{Probing, Causal Patching, and Representation Geometry.}
+Linear probes \citep{belinkov-2022-probing,hewitt-liang-2019-designing}, CKA \citep{kornblith-etal-2019-cka}, and Logit-Lens \citep{nostalgebraist-2020-logitlens,belrose-etal-2023-tunedlens} measure decodability without identifying causal weights, while activation steering \citep{rimsky-etal-2024-steering,arditi-etal-2024-refusal} can conflate upstream routing with direct logit writing \citep{makelov-etal-2024-subspace}. Following causal tracing and activation patching \citep{meng-etal-2022-rome,wang-etal-2023-ioi,zhang-nanda-2024-patching}, we combine non-oracle adapter swaps (with same-order seed and sublayer controls), cross-order residual patching, shared-prefix selectivity controls, Procrustes alignment, and unembedding-subspace projections.
+
+\section{Tasks, Interventions, and Diagnostic Protocol}
+\label{sec:setup}
+
+\paragraph{Benchmarks and Models.}
+We fine-tune \texttt{Llama-3.1-8B-Instruct} (32 layers; \citealp{grattafiori-etal-2024-llama}) and \texttt{Qwen2.5-7B-Instruct} (28 layers; \citealp{yang-etal-2024-qwen25}) using rank-$16$ LoRA \citep{hu-etal-2022-lora} on all attention and MLP projections while keeping base weights and the output projection frozen in \texttt{bfloat16} (full recipe and verbatim prompts in Appendix~\ref{app:impl}):
+\begin{itemize}\setlength{\itemsep}{1.2pt}\setlength{\parskip}{0pt}\setlength{\topsep}{1.5pt}
+\item \textbf{Structured SLU (MixATIS$\to$BlendATIS).} Models emit slots-first JSON containing slot spans and an intent list (17 intents, omitted from the prompt), trained on MixATIS without augmentation. We evaluate in-domain Dev ($759$) and Test ($828$) Overall Accuracy (OA) alongside zero-shot BlendATIS In-Vocab Zero-Overlap Intent Accuracy ($685$ turns: $500$ $K{=}2$, $185$ $K{=}3$), plus auxiliary BlendSNIPS (Table~\ref{tab:app-raw-stop}).
+\item \textbf{Natural Multi-Label (SemEval-2018 Task~1c).} Following \citet{ma-etal-2025-large-language}, models classify English tweets ($6{,}838$ train, $886$ val, $3{,}259$ test; $11$ emotions; $1{,}435$ with $K{\ge}3$) as compact JSON \texttt{\{"labels":[...]\}} without slots or phrasing shift.
+\end{itemize}
+
+\paragraph{Training-Order Interventions.}
+All full-data runs share identical optimizer steps and random seeds, varying only target label order: (1)~\textbf{Canonical (\texttt{A$\to$Z})}; (2)~\textbf{Reverse (\texttt{Z$\to$A})}; (3)~\textbf{Two Fixed Random Permutations ($\pi_{\text{rand1}}$, $\pi_{\text{rand2}}$)} on SemEval\footnote{Full permutations in Appendix~\ref{app:impl}; $\pi_{\text{rand2}}$ additionally shuffles the allowed-emotion list in every prompt to rule out alphabetical prompt leakage.}; (4)~\textbf{Held-Out Pairs ($\pi_{\text{rand1}}$)}, removing all $1{,}023$ training tweets containing six non-adjacent pairs $(A,C)$ while retaining bridging pairs $(A,B)$ and $(B,C)$ ($546$ vs.\ $642$ steps); (5)~\textbf{Random Order}, uniformly reshuffling each example's labels every epoch; and (6)~\textbf{Balanced-$K$} on MixATIS, resampling $K{=}2,3$ at $1{:}1$ under alphabetical order.
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{Premature termination and directional recovery suppression across four fixed total orders.} ID Acc.\ reports MixATIS Test OA (raw greedy) or SemEval Test Jaccard. \texttt{Prem.\ Share/Rate} gives the exact-two share of $K{=}3$ \emph{errors} on BlendATIS (0\% over-prediction) vs.\ the premature-subset rate over \emph{all} $K{\ge}3$ tweets on SemEval. Stop AUROC scores complete ($P{=}Y$) vs.\ premature ($P{\subsetneq}Y$) stops by $+\Delta_{\text{stop}}$ ($^\dagger$stratified by highest emitted rank on exact-$(K{-}1)$ cohorts, Table~\ref{tab:app-transitivity}b). Recovery columns compare \textbf{later-ranked (\texttt{Aft})} vs.\ \textbf{earlier-ranked (\texttt{Bef})} omissions relative to the bracketed reference order on syntactically valid exact-$(K{-}1)$ natural-stop prefixes (e.g., $n{=}29/47$ on Llama Canonical, $n{=}16/69$ on Qwen2.5 Reverse, $n{=}13/68$ on Qwen2.5 Random); $^*$alphabetical partitioning of $\pi_{\text{rand1}}$ stops is flat (24.0\% vs.\ 24.7\%); $\pi_{\text{rand2}}$ was evaluated as a natural-stop and leave-one-out (LOO) control.}
+\label{tab:interventions}
+\footnotesize
+\renewcommand{\arraystretch}{0.88}
+\setlength{\tabcolsep}{3.6pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l c c c c c c@{}}
+\toprule
+\textbf{Benchmark / Regime [Ref.\ Order]} & \textbf{ID Acc.} & \textbf{$K{\ge}3$ EM} & \textbf{Prem.\ Share/Rate} & \textbf{$\Delta_{\text{stop}}$ AUC} & \textbf{Nat.\ Aft / Bef} & \textbf{LOO $>{\max}$ / mid / $<{\min}$ (All [95\% CI])} \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Structured SLU: MixATIS $\to$ BlendATIS $K{=}3$ (\texttt{Llama-3.1-8B}, raw greedy, $n{=}185$, $555$ LOO, 185-cluster CI)}} \\
+Canonical (\texttt{A$\to$Z}) [\texttt{A$\to$Z}] & 57.1 & 50.8 & 89.0\% (err) & .703 (.755$^\dagger$) & \textbf{96.6} / 55.3 & \textbf{94.6} / 72.4 / 57.3 \ (74.8 [71.2, 78.2]) \\
+Balanced-$K$ (\texttt{A$\to$Z}, $1{:}1$) [\texttt{A$\to$Z}] & 56.6 & \textbf{54.6} & 91.7\% (err) & .763 & \textbf{88.5} / 50.9 & \textbf{95.1} / 64.9 / 42.2 \ (67.4 [63.8, 71.2]) \\
+Reverse (\texttt{Z$\to$A}) [\texttt{A$\to$Z} ref.] & 56.4 & 30.8 & 93.0\% (err) & .789 & 52.2 / \textbf{98.1} & 28.6 / 61.6 / \textbf{80.0} \ (56.8 [53.5, 60.2]) \\
+\textbf{Random Order (Unif.)} [\texttt{A$\to$Z}] & \textbf{58.9} & 47.0 & 94.9\% (err) & \textbf{.888} (\textbf{.903}$^\dagger$) & \textbf{87.1} / \textbf{93.8} & \textbf{98.9} / \textbf{95.7} / \textbf{96.8} \ (\textbf{97.1} [95.7, 98.4]) \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Cross-Backbone SLU: MixATIS $\to$ BlendATIS $K{=}3$ (\texttt{Qwen2.5-7B}, raw greedy, $n{=}185$, $555$ LOO)}} \\
+Canonical (\texttt{A$\to$Z}) [\texttt{A$\to$Z}] & \textbf{56.8} & 49.7 & 81.7\% (err) & .782 & \textbf{85.0} / 30.4 & \textbf{88.6} / 43.8 / 19.5 \ (50.6) \\
+Reverse (\texttt{Z$\to$A}) [\texttt{A$\to$Z} ref.] & 54.8 & 48.1 & 88.5\% (err) & .818 & 31.2 / \textbf{79.7} & 84.3 / 83.8 / \textbf{88.6} \ (85.6) \\
+\textbf{Random Order (Unif.)} [\texttt{A$\to$Z}] & 54.5 & \textbf{53.0} & 93.1\% (err) & \textbf{.913} & \textbf{84.6} / \textbf{83.8} & \textbf{98.9} / \textbf{96.8} / \textbf{94.1} \ (\textbf{96.6}) \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Natural Multi-Label: SemEval-2018 Task~1c (\texttt{Llama-3.1-8B}, Test $n{=}3{,}259$, $K{\ge}3$ $n{=}1{,}435$, $3{,}165$ LOO)}} \\
+Canonical (\texttt{A$\to$Z}) [\texttt{A$\to$Z}] & \textbf{64.6} & \textbf{24.3} & 46.5\% (all) & .476 (.596$^\dagger$) & \textbf{70.5} / \textbf{0.0} & \textbf{81.1} / 5.8 / 3.0 \ (30.0) \\
+Reverse (\texttt{Z$\to$A}) [\texttt{A$\to$Z} ref.] & 63.8 & 21.3 & 49.2\% (all) & .551 & \textbf{0.0} / \textbf{33.7} & 6.6 / 37.8 / \textbf{86.6} \ (43.7) \\
+Fixed Perm.\ $\pi_{\text{rand1}}$ [$\pi_{\text{rand1}}$ ref.]$^*$ & 63.9 & 23.9 & 45.1\% (all) & .581 & \textbf{83.3} / \textbf{4.4}$^*$ & \textbf{82.7} / 21.0 / \textbf{4.5}$^*$ \ (36.0) \\
+\textbf{Fixed Perm.\ $\pi_{\text{rand2}}$ (No-Leak)} [$\pi_{\text{rand2}}$ ref.] & -- & -- & -- & -- & \textbf{72.7} / \textbf{12.6} & \textbf{76.5} / 35.6 / \textbf{2.8} \ (38.3) \\
+\textbf{Random Order (Unif.)} [\texttt{A$\to$Z}] & 63.3 & 10.0 & 68.0\% (all) & \textbf{.626} (\textbf{.641}$^\dagger$) & \textbf{66.4} / \textbf{69.1} & \textbf{74.1} / 79.6 / \textbf{80.5} \ (\textbf{78.1}) \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\paragraph{Diagnostic Protocol.}
+We construct three evaluation cohorts: (a)~SemEval Canonical exact-$(K{-}1)$ early stops ($n{=}542$: $234$ later-ranked and $308$ earlier-ranked omissions) for adapter swaps, activation patching, probing, and steering; (b)~legal one-label $K{=}2$ prefixes ($n{=}2{,}734$ SemEval including $562$ order-conflict prefixes; $n{=}1{,}000$ BlendATIS) for cross-order rule transfer; and (c)~held-out zero-co-occurrence pairs ($n{=}62$ two-label, $n{=}771$ all-$K$). Across these cohorts, we measure five signals (Figure~\ref{fig:overview}, Appendix~\ref{app:impl}): the \textbf{stop margin} $\Delta_{\text{stop}}{=}\log P(\text{\texttt{]}}) - \log P(\text{\texttt{,}})$ at Site~A (raw and rank-stratified AUROC), \textbf{forced continuation} Top-1 recovery at Site~B (natural stops and controlled 3-way leave-one-out prefixes), \textbf{LoRA swapping and residual patching}, \textbf{linear probing} with shared-prefix selectivity controls, and \textbf{first-label position geometry} via CKA and orthogonal Procrustes alignment.
+
+\section{Directional Suppression and Order Generalization}
+\label{sec:lockout}
+
+\subsection{Phrasing Shift Triggers Premature Stopping}
+\label{sec:triggers}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.84\textwidth]{figures/fig2_causal_mechanisms.pdf}
+\caption{\textbf{Causal mechanisms on SemEval-2018 and cross-architecture \texttt{Qwen2.5-7B}.} \textbf{(a)}~Directional suppression follows arbitrary fixed orders ($\pi_{\text{rand1}}$, prompt-shuffled $\pi_{\text{rand2}}$) and leaves a $3.3{\times}$ gap on held-out zero-co-occurrence two-label pairs (Table~\ref{tab:app-transitivity}). \textbf{(b)}~Cross-order residual patching across layers 4--28 separates context-wide unlocking at layer 12 (51.6\%) from arrival at Site~B at layer 16 (53.9\%), followed by conflict sign reversal by layer 20. \textbf{(c)}~LoRA controls verify 0\% same-order cross-seed leakage, MLP-dominated early unlocking (36.7\% vs.\ 0.3\% attention), tight two-seed stability, and 28-layer \texttt{Qwen2.5-7B} replication.}
+\label{fig:causal}
+\end{figure*}
+
+In-distribution MixATIS parsers almost never stop early on three-intent turns (0\% exact-two stops, $n{=}200$). Under BlendX phrasing shift, however, premature stopping becomes the dominant failure mode: 81--95\% of all $K{=}3$ errors across both backbones, key orders, and auxiliary BlendSNIPS are exact-two stops with zero over-prediction (Table~\ref{tab:app-raw-stop}). Simple length bias or label-count priors do not explain this behavior. An untuned 3-shot \texttt{Llama-3.1-8B} baseline heavily over-predicts on BlendATIS (81\% over-prediction vs.\ 1\% exact-two stops), and resampling training data to balance $K{=}2$ and $K{=}3$ leaves BlendATIS accuracy near Canonical while keeping 92\% of errors as premature stops (Table~\ref{tab:interventions}).
+
+To confirm that surface phrasing directly triggers stopping, we evaluate $200$ unseen three-clause ATIS triplets rendered under five connective templates while holding clause semantics fixed (Table~\ref{tab:app-templates}). Replacing explicit coordination (\emph{A, B and C}) with subordination (\emph{while A, B after C}) drops Canonical intent accuracy from 82.5\% to \textbf{31.0\%} ($p{=}8.8{\times}10^{-23}$, with 55\% premature stops) and similarly drops Random-Order accuracy from 94.5\% to 55.0\%. Phrasing shift directly pushes the Site-A stop margin over threshold, regardless of training order.
+
+\subsection{Order-Coupled Recovery Lockout}
+\label{sec:mirror}
+
+\paragraph{Why Fixed Orders Create an Asymmetric Barrier.}
+Under any fixed total order $\pi$, a legal prefix $P$ is never followed in training by a label $y^\star$ that ranks earlier than the highest label already emitted ($y^\star \prec_\pi \max_\pi P$), whereas uniform randomization distributes continuation mass evenly across all remaining labels. Directional suppression on seen transitions therefore originates from the fine-tuning support itself. The deeper questions are how rigidly fine-tuned LLMs enforce or generalize this zero-support boundary, which internal components maintain it despite linear decodability, and how order randomization alters stop calibration (Table~\ref{tab:interventions}).
+
+\paragraph{Arbitrary Fixed Permutations and Backbone Sensitivity.}
+Under Canonical (\texttt{A$\to$Z}) fine-tuning, forced continuation reliably recovers later-ranked omissions yet sharply suppresses earlier-ranked ones: on SemEval natural stops, recovery collapses from \textbf{70.5\% to 0.0\%}, and on BlendATIS leave-one-out prefixes it drops from 94.6\% to 57.3\% on Llama and from 88.6\% to 19.5\% on \texttt{Qwen2.5-7B}. Reversing supervision to \texttt{Z$\to$A} mirrors the asymmetry on every benchmark---flipping Llama SemEval natural stops to 0.0\% vs.\ 33.7\% and Qwen2.5 BlendATIS natural stops by nearly 50 points---though clean teacher-forced Qwen2.5 Reverse leave-one-out prefixes stay high across all positions (84--89\%), showing that suppression strength varies with label entropy and model inductive bias rather than forming a universal 0\% cliff.
+
+Critically, lockout tracks whatever arbitrary order is imposed during training, not alphabetical priors. On SemEval, training with fixed permutation $\pi_{\text{rand1}}$ produces a \textbf{79-point barrier} along $\pi_{\text{rand1}}$ (83.3\% vs.\ 4.4\%) while alphabetical partitioning of those exact stops is completely flat (24.0\% vs.\ 24.7\%). Repeating with a second permutation $\pi_{\text{rand2}}$ whose prompt shuffles the allowed emotions per example reproduces a \textbf{60-point barrier} (72.7\% vs.\ 12.6\%, Figure~\ref{fig:causal}a), ruling out prompt-order leakage. Per-epoch randomization substantially eliminates directional suppression on the evaluated benchmarks (97\% recovery on BlendATIS), and semantic controls confirm true utterance grounding: stripping slots retains 97\% recovery, whereas neutral text drops to 11\% and mismatched utterances fall to 0.2\% (Table~\ref{tab:app-loo-controls}).
+
+\paragraph{Pairwise Co-Occurrence vs.\ Transitive Generalization.}
+Does lockout merely reflect memorized pairwise transitions ($A{\to}C$ seen, $C{\to}A$ unseen), or does the model infer global order transitively? We remove all $1{,}023$ SemEval training tweets containing any of six held-out pairs $(A,C)$ ordered as $A \prec_{\pi} B \prec_{\pi} C$, leaving bridging pairs $(A,B)$ and $(B,C)$ intact (Figure~\ref{fig:causal}a, Table~\ref{tab:app-transitivity}a). On clean two-label test pairs ($n{=}62$), the zero-co-occurrence model still exhibits a \textbf{$3.3{\times}$ directional gap} (37.1\% vs.\ 11.3\%, nearly 10 points above Random Order's unigram asymmetry). Across all-$K$ held-out prefixes ($n{=}771$), however, the ratio narrows to $1.35{\times}$, matching Random Order's $1.37{\times}$ baseline. Thus pairwise co-occurrence drives most of the multi-label barrier, while clean two-label pairs show an exploratory carryover (a matched zero-co-occurrence Random baseline remains future work).
+
+\paragraph{Stop-Gate Separability.}
+Echoing \citet{jung-etal-2023-cluster}, per-epoch randomization actually increases \emph{default greedy} ($\beta{=}0$) premature stopping on Llama (e.g., SemEval $K{\ge}3$ exact match falls from 24.3\% to 10.0\%) because spreading continuation probability over unordered next labels shifts the default Site-A boundary toward closing. The key advantage of randomization lies instead in \emph{separability}: Canonical stop AUROC collapses selectively on earlier-ranked omissions (0.395 vs.\ 0.750 on SemEval; 0.644 vs.\ 0.860 on BlendATIS; Table~\ref{tab:app-transitivity}b). Even after stratifying by the highest emitted rank to remove remaining-vocabulary shrinkage, Random Order improves stop AUROC by \textbf{$+0.148$} on BlendATIS (0.755$\to$0.903; matching unbiased fixed-prefix AUROC 0.881$\to$0.975 in Table~\ref{tab:app-sft}) and by $+0.045$ on SemEval.
+
+\section{Causal Localization and SFT Dynamics}
+\label{sec:mechanism}
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{Causal localization via multi-seed LoRA swapping, sublayer splits, and cross-architecture transfer.} \textbf{(a)}~Two-seed means$\pm$half-range ($s{\in}\{42,123\}$) on SemEval's 308 locked-out earlier-ranked omissions (\texttt{Bef}); same-order cross-seed swaps remain 0.0\% across all four tested blocks (layers 0--11, 12--23, 24--31, 0--23). Full task utility, JSON validity, and block Frobenius norms appear in Table~\ref{tab:app-lora-full}. \textbf{(b)}~Distinct-weight cross-order swaps on legal one-label $K{=}2$ prefixes (SemEval $n{=}2{,}734$ with 562 conflict pairs; BlendATIS $n{=}1{,}000$; Llama Late/Early/Early+Mid = layers 24--31 / 0--11 / 0--23; Qwen2.5 28L = layers 20--27 / 0--9 / 0--19). SemEval Conflict $\Delta$ is \texttt{A$\to$Z}-favored minus $\pi_{\text{rand1}}$-favored accuracy (pp; masked = prefix-masked unseen scoring); ATIS columns report \texttt{Aft / Bef} recovery (\%).}
+\label{tab:causal}
+\small
+\renewcommand{\arraystretch}{0.92}
+\setlength{\tabcolsep}{4.8pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l ccc | l ccc@{}}
+\toprule
+\multicolumn{4}{@{}l|}{\textbf{(a) Unlocking / Implanting Lockout (SemEval, \texttt{Llama-3.1-8B})}} & \multicolumn{4}{@{}l}{\textbf{(b) Cross-Order Rule Transfer ($K{=}2$ Prefixes)}} \\
+\midrule
+\textbf{Adapter Intervention} & \textbf{Bef T1 (2-Seed)} & \textbf{Bef Margin} & \textbf{Test Jacc.} & \textbf{Base + Donor Block} & \textbf{Conflict $\Delta$} & \textbf{Llama ATIS} & \textbf{Qwen2.5 ATIS} \\
+\midrule
+Full Canonical & 0.0$\pm$0.0\% & $-9.09$ & 64.59 & Full Canonical (\texttt{A$\to$Z}) & $+73.6$ & 96.2 / 69.4 & 94.4 / 53.0 \\
+Same-Order Cross-Seed (4 blocks) & \textbf{0.0\%} & -- & -- & Full Donor ($\pi_{\text{rand1}}$ / Rev.) & $-12.1$ & 54.8 / 81.0 & 90.0 / 91.8 \\
+Late Swap (layers 24--31) & 0.2$\pm$0.2\% & $-8.13$ & -- & Canon.\ + Donor Late & $+69.8$ & 94.6 / 72.4 & 91.2 / 51.4 \\
+Mid Swap (layers 12--23) & 10.4$\pm$2.3\% & $-2.53$ & -- & Canon.\ + Donor Early & $+23.8$ & 77.6 / 81.4 & 94.4 / 76.6 \\
+Early-Off (layers 0--11 disabled) & 23.7\% & $-1.82$ & 60.43 & \textbf{Canon.\ + Donor Early+Mid} & \textbf{$-9.9$} & \textbf{56.8 / 80.8} & \textbf{90.8 / 90.2} \\
+Early Swap: \textbf{Attn-Only} (0--11) & 0.3\% & $-5.81$ & -- & \quad \emph{SemEval 0--11 Attn / MLP (masked)} & $+65.8$ / $+35.9$ & -- & -- \\
+Early Swap: \textbf{MLP-Only} (0--11) & \textbf{36.7\%} & $-1.05$ & -- & \quad \emph{SemEval 0--23 Attn / MLP (masked)} & $+38.8$ / $+11.7$ & -- & -- \\
+\cmidrule(lr){5-8}
+\textbf{Early Swap: Full (layers 0--11)} & \textbf{52.0$\pm$0.0\%} & $+0.04$ & 64.07 & Canon.\ + Rand.\ Late & -- & 95.8 / 75.4 & 93.6 / 61.0 \\
+\textbf{Early+Mid Swap (layers 0--23)} & \textbf{58.6$\pm$1.5\%} & $+0.17$ & 63.34 & Canon.\ + Rand.\ Early & -- & 98.0 / 91.8 & 95.2 / 83.0 \\
+Reverse Swap (Canon.\ into Rand., 0--11) & \textbf{10.6$\pm$2.8\%} & $-2.28$ & 61.55 & \textbf{Canon.\ + Rand.\ Early+Mid} & -- & \textbf{98.2 / 92.6} & \textbf{98.0 / 92.4} \\
+Full Random (2-Seed Mean) & 57.3$\pm$2.4\% & $+0.16$ & 63.32 & Full Random (reference) & -- & -- & 98.4 / 94.4 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\subsection{Early MLP Unlocking and Cross-Layer Localization}
+\label{sec:lora-swap}
+
+Because LoRA leaves the output projection frozen, lockout must arise from adapted residual computation. Logit-Lens projections \citep{nostalgebraist-2020-logitlens} on SemEval's 308 locked-out examples fall across layers 24--32 to \textbf{0.0\%} greedy accuracy (Table~\ref{tab:app-logitlens}). Yet linear probes trained on Site-B hidden states still decode the omitted label at \textbf{47.1\% Top-1 and 82.8\% Top-3} in the final layer---matching Random Order's 43.8\% / 82.1\% despite zero greedy output (Table~\ref{tab:app-patching}). Omitted labels therefore remain linearly predictable in the final residual stream despite zero greedy output, pointing to readout misalignment (though isolating utterance semantics from prefix cues on Site~B remains open).
+
+Readout profiles alone cannot pinpoint which adapted weights drive this suppression \citep{belrose-etal-2023-tunedlens}. We therefore run four causal interventions (Table~\ref{tab:causal}, Figure~\ref{fig:causal}b--c):
+
+\paragraph{Which adapters unlock suppressed labels?}
+Across two independent seeds, swapping blocks between two same-order Canonical checkpoints yields \textbf{0.0\%} unlocking across every layer block, confirming that cross-checkpoint incompatibility does not artificially break lockout. Swapping late adapters (layers 24--31) likewise has almost no Top-1 effect (\textbf{0.2\%}) even though late blocks carry substantial weight norm and hurt Test exact match by 2.8 points when disabled (Table~\ref{tab:app-lora-full}). Mid-layer swaps (layers 12--23) shift continuous margins substantially ($+6.6$ nats) but cross Top-1 on only 10.4\% of examples. In stark contrast, replacing just the \textbf{first twelve layers (0--11)} restores \textbf{52.0\%} Top-1 recovery while preserving 64.1\% Test Jaccard and 100\% valid JSON; conversely, transplanting Canonical layers 0--11 into Random Order implants lockout down to 10.6\%. Splitting layers 0--11 by sublayer shows that \textbf{MLP adapters produce the largest isolated unlocking effect (36.7\% vs.\ 0.3\% for attention)}, while attention still shifts continuous margins ($-9.09{\to}-5.81$) and joint swapping adds a further 15.3 points.
+
+\paragraph{Which adapters transfer a new ordering rule?}
+Weakening suppression and imposing a donor model's specific permutation $\pi$ involve overlapping but distinct depths (Table~\ref{tab:causal}b). On SemEval conflict prefixes where alphabetical order and $\pi_{\text{rand1}}$ disagree, swapping layers 0--11 weakens canonical preference ($+73.6 \to +23.8$\,pp) without reversing it; flipping the sign to match $\pi_{\text{rand1}}$ (\textbf{$-9.9$\,pp} vs.\ Full $\pi_{\text{rand1}}$ $-12.1$\,pp) requires jointly swapping \textbf{both attention and MLP adapters across layers 0--23}. A related depth-dependent pattern appears on BlendATIS across both architectures: on Llama, early layers alone nudge the gap slightly negative ($-3.8$\,pp) while early-to-mid swaps closely match Full Reverse (56.8/80.8\%); on 28-layer \texttt{Qwen2.5-7B} (where Full Reverse itself is nearly symmetric at 90.0/91.8\%), early-to-mid swaps (layers 0--19) eliminate \textbf{98.6\%} of Canonical's directional gap (90.8/90.2\%, vs.\ 51.4\% for late layers 20--27).
+
+\paragraph{How does residual patching trace information flow?}
+Patching donor residual streams into the Canonical model on identical inputs (Figure~\ref{fig:causal}b, Table~\ref{tab:app-patching}) separates context encoding from Site-B readout. On \texttt{Rand}$\to$\texttt{Canon}, patching all tokens jumps sharply at \textbf{layer 12 (51.6\%)}, whereas patching only the Site-B token stays at 9.4\% at layer 12 before surging to \textbf{53.9\% at layer 16}. On $\pi_{\text{rand1}}$ conflicts, preference reverses between \textbf{layers 16 and 20} and amplifies through layers 24--28.
+
+Taken together, these four interventions localize functional control cleanly without overclaiming upper-layer mechanics: early MLP adapters (layers 0--11) produce the largest isolated unlocking effect, the layer 12$\to$16 patching transition is consistent with mid-layer routing of contextual information to Site~B alongside broader early-to-mid $\pi$-transfer, and final-layer states preserve linear predictability despite zero readout under the frozen output projection.
+
+\subsection{Site-Selective Steering and Logit-Writing Controls}
+\label{sec:steering}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/fig3_sft_and_layers.pdf}
+\caption{\textbf{Two-seed SFT trajectories and stop-stratified probing (\texttt{Llama-3.1-8B}, MixATIS$\to$BlendATIS).} \textbf{(a--b)}~Canonical and Random Order diverge within 10--15\% of fine-tuning across both seeds ($s{=}42$ solid, $s{=}123$ dashed), while Random maintains high fixed-prefix Stop AUROC (right axis). \textbf{(c)}~Stratifying all 555 BlendATIS prefixes by Canonical's stop decision shows equal untuned difficulty across both subsets, localized Canonical stagnation on stopped prefixes, and a $+19.2$-point gain under Random Order.}
+\label{fig:sft-layers}
+\end{figure*}
+
+To test whether label selection (Site~B) and list closing (Site~A) respond independently to activation interventions, we extract unit-norm, train-only mean-difference directions for each site and run a matched $2{\times}2$ steering matrix at layers 24 and 28 on SemEval's 308 locked-out tweets (Table~\ref{tab:app-steering}). At layer 28 ($\alpha{=}30$), adding the target-label direction raises Site-B recovery from 0\% to \textbf{41.2\%} (20.1\% oracle-free via a layer-24 probe) while flipping only 2.3\% of Site-A stops. Conversely, adding the continuation direction flips \textbf{96.1\%} of Site-A stops (100\% near boundary) with \textbf{0.0\%} Site-B recovery.
+
+Unembedding-subspace controls expose an instructive mechanistic difference between the two sites \citep{makelov-etal-2024-subspace}. At Site~B, steering toward a strictly \emph{absent} earlier-ranked label still elicits that wrong label 38.0\% of the time (39.9\% on eligible tweets), and projecting the steering vector orthogonal to the emotion unembedding subspace cuts target recovery from 41.2\% to 15.9\%, confirming heavy direct logit writing. At Site~A, however, only 12.1\% of the continuation vector lies in the punctuation unembedding subspace, and its orthogonal component still flips \textbf{100\% of stops} ($-6.80$ nats). This negative control on Site-B steering highlights why our primary localization rests on non-oracle LoRA swaps and residual patching rather than activation steering.
+
+\subsection{Pre-Stop Probing, Selectivity, and SFT Dynamics}
+\label{sec:stage2}
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{Pre-stop probing and matched-$K{=}3$ first-label geometry.} Pre-Decode reads the final prompt token before \texttt{\{}. Llama MixATIS uses $2{,}000$-sample probes (regularization sweeps and shared-prefix Hewitt--Liang selectivity in Table~\ref{tab:app-probe-reg}); \texttt{Ind.} tests an independent seed's failure cohort ($s{=}123$, $n{=}72$). SemEval parentheses show later/earlier-ranked omissions. First-label position (Pos-0, final layer) compares hidden probe F1 / Exact-3 vs.\ output ranking ($^*$Untuned SemEval on full test set; CKA and Procrustes in Table~\ref{tab:app-pos0-matched}).}
+\label{tab:probes}
+\footnotesize
+\renewcommand{\arraystretch}{0.88}
+\setlength{\tabcolsep}{3.4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l cc cc cc cc@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{Pre-Decode (Mid/Last)}} & \multicolumn{2}{c}{\textbf{Pre-Stop Mid (L24/L21)}} & \multicolumn{2}{c}{\textbf{Pre-Stop Last (L32/L28)}} & \multicolumn{2}{c}{\textbf{Pos-0 $K{=}3$ (Hid.\ / Out.)}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}
+\textbf{Benchmark / Model} & \textbf{Nat.\ T1} & \textbf{LOO T1} & \textbf{Nat.\ (Ind.)} & \textbf{LOO T1/T3} & \textbf{Nat.\ (Ind.)} & \textbf{LOO T1/T3} & \textbf{Hid.\ F1/Ex3} & \textbf{Out.\ Ex3/R@3} \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{MixATIS $\to$ BlendATIS (\texttt{Llama-3.1-8B}; Nat.\ $n{=}81$, Ind.\ $n{=}72$, LOO $n{=}555$; Pos-0 OOD $K{=}3$ $n{=}185$)}} \\
+Untuned Base & 25.9 / 29.6 & 31.9 / 34.1 & 43.2 (48.6) & 40.7 / 67.0 & 49.4 (52.8) & 53.9 / 77.1 & 64.1 / 35.1 & -- \\
+Canonical (\texttt{A$\to$Z}) & 22.2 / 27.2 & 37.5 / 42.5 & 37.0 (40.3) & 60.7 / 80.5 & 32.1 (29.2) & 64.1 / 79.8 & 64.4 / 46.5 & 3.2 / 53.3 \\
+\textbf{Random Order} & 23.5 / 27.2 & \textbf{44.5 / 47.9} & \textbf{51.9} (\textbf{45.8}) & \textbf{82.0 / 94.6} & \textbf{56.8} (\textbf{48.6}) & \textbf{82.2 / 91.9} & \textbf{73.8 / 68.1} & \textbf{49.7 / 81.1} \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{MixATIS $\to$ BlendATIS (\texttt{Qwen2.5-7B}; L21/L28; Nat.\ $n{=}76$ Canon./Untuned, $n{=}77$ Rand.; LOO $n{=}555$, Pos-0 $n{=}185$)}} \\
+Untuned Base & 18.4 / 21.1 & 28.5 / 26.5 & 39.5 & 51.0 / 76.0 & 39.5 & 54.6 / 77.3 & -- & -- \\
+Canonical (\texttt{A$\to$Z}) & -- & -- & 11.8 & 47.2 / 73.0 & 13.2 & 56.2 / 77.8 & -- & 2.2 / 49.9 \\
+\textbf{Random Order} & 26.0 / 24.7 & 39.5 / 39.5 & \textbf{61.0} & \textbf{84.9 / 92.4} & \textbf{54.5} & \textbf{84.7 / 92.4} & -- & \textbf{74.1 / 91.2} \\
+\midrule
+\multicolumn{9}{@{}l}{\emph{SemEval-2018 Task~1c (\texttt{Llama-3.1-8B}; Nat.\ $n{=}542$ [234 Aft / 308 Bef]; Matched Pos-0 $K{=}3$ $n{=}400$)}} \\
+Untuned Base & -- & -- & 37.1 (36.8/37.3) & -- & 37.5 (41.5/34.4) & -- & 52.2 / 29.1$^*$ & -- \\
+Canonical (\texttt{A$\to$Z}) & -- & -- & 43.9 (49.6/39.6) & -- & 44.1 (51.3/38.6) & -- & \textbf{58.2} / 38.3 & 5.3 / 53.8 \\
+\textbf{Random Order} & -- & -- & \textbf{45.6} (52.6/40.3) & -- & \textbf{47.0} (52.1/43.2) & -- & 58.0 / \textbf{38.5} & \textbf{46.3 / 78.5} \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+Pre-stop hidden representations behave differently under distribution shift than in-domain (Table~\ref{tab:probes}). On in-domain SemEval, Canonical fine-tuning stays above the untuned base model on both earlier- and later-ranked stops. Under BlendATIS phrasing shift, however, Canonical final-layer probing falls sharply \emph{below} the untuned model on natural early stops ($-17.3$\,pp on Llama, $-26.3$\,pp on Qwen2.5), whereas Random Order stays well above both.
+
+To verify that probes decode the missing utterance intent rather than memorizing the emitted prefix pair $(y_1, y_2)$, we run a shared-prefix Hewitt--Liang control that assigns each ordered prefix pair a random target class (Table~\ref{tab:app-probe-reg}). The untuned model shows negative selectivity ($-22.2$\,pp), revealing heavy prefix-pair shortcuts; Canonical raises selectivity to $+18.6$\,pp, and Random Order reaches \textbf{$+43.6$\,pp} across five orders of regularization strength.
+
+Selection-bias controls confirm that Canonical's drop is not an artifact of conditioning on its own mistakes. Stratifying all 555 BlendATIS prefixes by Canonical's stop decision shows flat untuned difficulty across both subsets, localized Canonical stagnation on stopped prefixes, and a $+19.2$-point gain under Random Order (Figure~\ref{fig:sft-layers}c). On an independent seed's failure cohort, Canonical still drops 23.6 points below Untuned while Random preserves 48.6\%. Checkpoint trajectories across both seeds show that Canonical and Random Order diverge within the \textbf{first 10--15\% of fine-tuning (82--124 steps)}, where Random stabilizes fixed-prefix Stop AUROC above 0.95 and earlier-ranked recovery above 90\% (Figure~\ref{fig:sft-layers}a--b, Table~\ref{tab:app-sft}).
+
+\subsection{First-Label Geometry and Orthogonal Alignment}
+\label{sec:pos0}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\columnwidth]{figures/fig4_single_model_remedy.pdf}
+\caption{\textbf{Single-pass closing-bias ($\beta$) decoding trade-offs (\texttt{Llama-3.1-8B}).} Pairing Random Order with $\beta{<}0$ extends BlendATIS $K{=}3$ well beyond Canonical's peak \textbf{(a)} and expands the SemEval Macro-F1 vs.\ Jaccard frontier at one decoding pass vs.\ 5-pass self-consistency \textbf{(b)}.}
+\label{fig:remedy}
+\end{figure}
+
+At the first label position, Canonical fine-tuning trains the model to predict only the earliest label in the set, whereas Random Order averages supervision over all members of $Y$, lifting Exact-3 output ranking by an order of magnitude (Table~\ref{tab:probes}). On SemEval, final-layer hidden decodability is virtually identical between orders (58.2\% vs.\ 58.0\% F1), yet raw cross-model probe transfer drops from 41.3\% to 28.0\%. Computing Linear CKA \citep{kornblith-etal-2019-cka} and fitting an orthogonal Procrustes alignment on training tweets confirms that both models span nearly the same geometry (\textbf{CKA $= 0.961$}) and that orthogonal alignment fully restores cross-model transfer (\textbf{43.5\%}; Table~\ref{tab:app-pos0-matched}). On slots-first SLU, Random Order additionally boosts first-label hidden set encoding on both MixATIS and BlendATIS, persisting even when slot spans are masked out.
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{Single-pass closing-bracket bias ($z'_{\text{stop}}{=}z_{\text{stop}}{+}\beta$, $\beta{<}0$) across structured SLU and SemEval-2018.} \texttt{Passes} counts decoding passes per example. \textbf{(a)}~SLU Dev/Test OA and zero-shot BlendATIS In-Vocab ($n{=}685$), $K{=}3$ ($n{=}185$), $K{=}2$ ($n{=}500$), and $K{\le}2$ over-prediction ($^\dagger$post-repair OA; Qwen2.5 uses a unified batched logit-bias decoding protocol across $\beta$, Appendix~\ref{app:impl}; Dev-selected chooses the strongest negative $\beta \in \{0,-2,-4,-6,-8\}$ within $0.2$\,pp of greedy Dev OA). \textbf{(b)}~SemEval-2018 Test ($n{=}3{,}259$, $K{\ge}3$ $n{=}1{,}435$) comparing validation-selected $\beta$ against 5-pass self-consistency (SC5).}
+\label{tab:remedy}
+\footnotesize
+\renewcommand{\arraystretch}{0.88}
+\setlength{\tabcolsep}{4.2pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l c cccccc@{}}
+\toprule
+\multicolumn{8}{@{}l}{\textbf{(a) Structured SLU: MixATIS $\to$ BlendATIS (\texttt{Llama-3.1-8B} \& \texttt{Qwen2.5-7B})}} \\
+\midrule
+\textbf{Model / Decoding Strategy} & \textbf{Passes} & \textbf{Dev OA} & \textbf{Test OA} & \textbf{BlendATIS IV} & \textbf{Blend.\ $K{=}3$} & \textbf{Blend.\ $K{=}2$} & \textbf{$K{\le}2$ Over-Pred.} \\
+\midrule
+Llama Canonical Greedy ($\beta{=}0$) & $1\times$ & 81.69 & 57.13 & 72.12 & 50.81 & 80.00 & 0.0\% \\
+Llama Canonical + Beam-$4$ ($\text{lp}{=}1.5$) & $4\times$ & -- & -- & 72.9 & 54.6 & -- & -- \\
+Llama Canonical + Count Head (MLP) & $1\times$ & -- & 59.5$^\dagger$ & 55.8 & 34.6 & -- & -- \\
+Llama Canonical + $\beta{=}{-}6$ (test peak) & $1\times$ & 81.03 & 56.64 & 78.69 & 61.62 & 85.00 & 1.4\% \\
+Llama Random Order Greedy ($\beta{=}0$) & $1\times$ & \textbf{86.56} & \textbf{58.94} & 74.74 & 47.03 & 85.00 & 0.0\% \\
+\textbf{Llama Random + $\beta{=}{-}6$ (Dev-selected)} & $1\times$ & 86.43 & 58.57 & \textbf{84.67} & 71.35 & \textbf{89.60} & \textbf{0.6\%} \\
+Llama Random + $\beta{=}{-}8$ (high-recall) & $1\times$ & 85.77 & 58.21 & 83.50 & \textbf{77.84} & 85.60 & 2.4\% \\
+\midrule
+Qwen2.5 Canonical Greedy ($\beta{=}0$) & $1\times$ & -- & \textbf{55.31} & 78.25 & 53.51 & 87.40 & 0.4\% \\
+Qwen2.5 Canonical + $\beta{=}{-}2$ (test peak) & $1\times$ & -- & 53.99 & 80.15 & 60.00 & 87.60 & 1.4\% \\
+Qwen2.5 Random Order Greedy ($\beta{=}0$) & $1\times$ & -- & 54.47 & 73.72 & 52.97 & 81.40 & \textbf{0.2\%} \\
+\textbf{Qwen2.5 Random + $\beta{=}{-}6$ (transferred)} & $1\times$ & -- & 54.59 & \textbf{84.82} & \textbf{74.05} & \textbf{88.80} & 1.2\% \\
+\midrule
+\multicolumn{8}{@{}l}{\textbf{(b) Natural Multi-Label: SemEval-2018 Task~1c Test (\texttt{Llama-3.1-8B}, $n{=}3{,}259$)}} \\
+\midrule
+\textbf{Model / Decoding Strategy} & \textbf{Passes} & \textbf{Jaccard} & \textbf{Exact EM} & \textbf{$K{\ge}3$ EM} & \textbf{Macro-F1} & \textbf{Micro-F1} & \textbf{$K{\le}2$ Ov.\ / Mean $\bar{K}$} \\
+\midrule
+Canonical Greedy ($\beta{=}0$) & $1\times$ & \textbf{64.59} & \textbf{32.13} & 24.25 & 58.76 & \textbf{74.64} & 47.0\% / 2.42 \\
+Canonical + $\beta{=}{-}0.5$ (val Macro-F1) & $1\times$ & 63.88 & 29.83 & 25.99 & 59.52 & 74.32 & 55.3\% / 2.57 \\
+Canonical + $\beta{=}{-}1.5$ & $1\times$ & 60.26 & 21.48 & 26.34 & 60.11 & 71.95 & 75.2\% / 2.94 \\
+Canonical SC5 Vote ($\ge 2/5$) & $5\times$ & 62.84 & 27.19 & 26.27 & 61.25 & 73.74 & 62.5\% / 2.74 \\
+Random SC5 Vote ($\ge 2/5$) & $5\times$ & 63.69 & 29.79 & 23.28 & 60.54 & 74.25 & 51.5\% / 2.51 \\
+Random Order Greedy ($\beta{=}0$) & $1\times$ & 63.32 & 31.27 & 10.03 & 56.52 & 73.30 & \textbf{29.3\%} / 2.08 \\
+\textbf{Random Order + $\beta{=}{-}1.0$ (val Micro-F1)} & $1\times$ & 63.65 & 29.49 & 23.48 & 60.87 & 74.09 & 57.0\% / 2.57 \\
+\textbf{Random Order + $\beta{=}{-}1.5$ (val Macro-F1)} & $1\times$ & 62.40 & 25.96 & \textbf{31.08} & \textbf{61.51} & 73.41 & 74.8\% / 2.90 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\section{Single-Pass Decoding Validation}
+\label{sec:remedy}
+
+Our mechanistic account yields a direct behavioral prediction: adding a negative scalar bias $\beta{<}0$ to the closing-bracket logit after at least one emitted label ($z'_{\text{stop}}{=}z_{\text{stop}}{+}\beta$, equivalent to multiplicative EOS scaling $p'(\text{EOS})\propto e^\beta p(\text{EOS})$ before renormalization; \citealp{li-etal-2024-dynamic}) should work far better on Random Order than on Canonical models. On Canonical models, weaker stop separability invites false positives while directional lockout blocks recovery of earlier-ranked labels; on Random Order, removing both bottlenecks should amplify single-pass recall (Figure~\ref{fig:remedy}, Table~\ref{tab:remedy}).
+
+\paragraph{Structured SLU Under Phrasing Shift.}
+On Canonical \texttt{Llama-3.1-8B}, 4-way beam search barely lifts BlendATIS $K{=}3$ (54.6\%), an auxiliary count head collapses under shift (34.6\%), and closing bias plateaus at 61.6\% $K{=}3$ ($+10.8$\,pp over greedy). On Random Order, choosing the strongest negative bias on MixATIS Dev ($\beta \in \{0,{-}2,{-}4,{-}6,{-}8\}$) within $0.2$\,pp of greedy Dev OA selects $\beta{=}{-}6$ (Dev 86.43\% vs.\ 86.56\%, IA 93.94\%), which transfers zero-shot to \textbf{84.7\% BlendATIS IV} ($p{=}2.2{\times}10^{-6}$, exact McNemar) and \textbf{71.4\% $K{=}3$}---a $+24.3$-point jump from greedy, giving a \textbf{$+13.5$-point interaction advantage} over Canonical and $+9.7$ points absolute ($p{=}0.0064$) at less than half the $K{=}2$ over-prediction rate (0.6\% vs.\ 1.4\%). Transferring that same $\beta{=}{-}6$ to \texttt{Qwen2.5-7B} reaches \textbf{74.1\% $K{=}3$}, exceeding Canonical's test-sweep peak ($\beta{=}{-}2$) by \textbf{$+14.1$ points}.
+
+\paragraph{Precision--Recall Trade-Offs on SemEval-2018.}
+Because SemEval has no phrasing shift, Canonical Greedy retains the highest Jaccard (64.6\%) and Micro-F1 (74.6\%), while validation-selected $\beta$ exposes two clear regimes. First, maximizing validation Macro-F1 selects Random $\beta{=}{-}1.5$, which improves Macro-F1 (\textbf{61.5\%}, $+2.0$\,pp over Canonical's validation-selected $\beta{=}{-}0.5$ and $+1.4$\,pp over Canonical $\beta{=}{-}1.5$) and $K{\ge}3$ exact match (\textbf{31.1\%}, $p{=}1.4{\times}10^{-7}$), at the explicit cost of lower Jaccard ($-2.2$\,pp), lower exact match, and high $K{\le}2$ over-prediction (74.8\%). Second, maximizing Micro-F1 selects Random $\beta{=}{-}1.0$, matching 5-pass self-consistency Macro-F1 within 0.4 points (60.9\% vs.\ 61.3\%) at $1{\times}$ decoding cost while improving Jaccard and lowering over-prediction.
+
+\section{Conclusion and Limitations}
+\label{sec:conclusion}
+
+Separating initial omission, pre-stop gating, and post-omission recovery explains why fixed serialization creates an asymmetric recovery barrier in fine-tuned generative set parsers. Across structured SLU and multi-label emotion classification on \texttt{Llama-3.1-8B} and \texttt{Qwen2.5-7B}, fixed training orders selectively lock out earlier-ranked omissions and degrade stop separability. Linear probes show that omitted labels remain decodable in the final layer despite zero greedy readout, while multi-seed adapter swaps, sublayer ablations, and residual patching show that early MLP adapters strongly govern recovery unlocking and early-to-mid layers transfer the ordering rule. Per-epoch randomization removes lockout, sharpens stop separability, and amplifies single-pass closing-bracket control under phrasing shift.
+
+\paragraph{Limitations.}
+Our study covers 7B--8B English models with up to 17 labels, using two-seed LoRA swaps and single-seed downstream sweeps; scaling to larger label spaces (e.g., GoEmotions; \citealp{demszky-etal-2020-goemotions}), adding a matched zero-co-occurrence Random baseline, separating prefix-only from input-only patching, and adding Site-B selectivity controls remain open directions. High-strength Site-B steering conflates recovery with unembedding logit writing (\S\ref{sec:steering}), and lowering $\beta$ trades SemEval Jaccard and over-prediction for higher Macro-F1 and $K{\ge}3$ recall.\write16{ICML-MAIN-PAGES=\thepage}
+
+\clearpage
+\write16{ICML-IMPACT-PAGE=\thepage}
+\section*{Impact Statement}
+This paper analyzes premature termination and serialization-induced recovery bias in fine-tuned generative language models using exclusively publicly available research benchmarks (MixATIS, MixSNIPS, BlendX, and SemEval-2018 Task~1c) and open-weight LLMs under their respective licenses. Because both omitting active user intents (false negatives) and over-predicting unintended actions under recall tuning (false positives) can cause unintended execution in dialogue assistants or skew affective analytics, practitioners deploying generative multi-label parsers should audit per-cardinality precision--recall behavior across target serializations and require confirmation before high-impact actions.
+
+{\sloppy
+\bibliography{references}
+\bibliographystyle{icml2026}
+}
+
+\clearpage
+\appendix
+\onecolumn
+\makeatletter
+\setlength{\@fptop}{0pt}
+\setlength{\@fpsep}{14pt plus 2pt minus 2pt}
+\setlength{\@fpbot}{0pt plus 1fil}
+\makeatother
+\input{appendix}
+
+\end{document}
